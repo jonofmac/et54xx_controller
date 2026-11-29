@@ -39,7 +39,9 @@ from capacity import (
     Sample,
     TestConfig,
     list_visa_resources,
+    load_samples,
     load_settings,
+    resume_state,
     save_settings,
     validate_config,
 )
@@ -233,6 +235,20 @@ class RunState:
             self.anchor_elapsed = sample.elapsed_s
             self.anchor_wall = time.monotonic()
 
+    def seed_history(self, samples: list[Sample]) -> None:
+        """Show an existing log before new samples are appended."""
+        with self.lock:
+            self.samples = list(samples)
+            if not samples:
+                return
+            self.start_voltage = samples[0].voltage_v
+            self.anchor_elapsed = samples[-1].elapsed_s
+            self.anchor_wall = time.monotonic()
+            for sample in samples:
+                if sample.source != "resting":
+                    self.start_current = sample.current_a
+                    break
+
     def set_status(self, text: str) -> None:
         with self.lock:
             self.status = text
@@ -404,6 +420,18 @@ def apply_menu_key(buffer: str, key: str) -> tuple[str, str | None]:
     if key.isprintable():
         return buffer + key, None
     return buffer, None
+
+
+def log_choice(answer: str | None, resumable: bool) -> str:
+    """Map a typed answer to continue, overwrite, or cancel."""
+    if answer is None:
+        return "cancel"
+    word = answer.strip().lower()
+    if resumable and word in {"c", "continue"}:
+        return "continue"
+    if word in {"o", "overwrite", "y", "yes"}:
+        return "overwrite"
+    return "cancel"
 
 
 def classify_command(text: str) -> tuple[str, int | None]:
@@ -1353,6 +1381,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--list-ports", action="store_true", help="print serial resources and exit")
     parser.add_argument("--start", action="store_true", help="start the discharge without the menu")
     parser.add_argument("--yes", action="store_true", help="overwrite an existing CSV without asking")
+    parser.add_argument(
+        "--continue",
+        dest="continue_session",
+        action="store_true",
+        help="append to an existing CSV and keep its amp-hours, energy, and elapsed time",
+    )
     return parser
 
 
@@ -1529,7 +1563,7 @@ class CliApp:
             if action == "start":
                 self.run_discharge(confirm=True, assume_yes=False)
 
-    def run_discharge(self, confirm: bool, assume_yes: bool) -> int:
+    def run_discharge(self, confirm: bool, assume_yes: bool, continue_session: bool = False) -> int:
         resource = self.form.resource.strip()
         if not resource or resource == RESOURCE_PROMPT:
             self.note("Enter a resource path first.", error=True)
@@ -1540,25 +1574,30 @@ class CliApp:
             self.note(error or "Check the test settings.", error=True)
             print(self.notice, file=sys.stderr)
             return 2
+        resume = None
+        prior: list[Sample] = []
         if config.csv_enabled:
             path = Path(config.csv_path).expanduser()
             if path.exists() and path.is_file():
-                if assume_yes:
-                    pass
-                elif not sys.stdin.isatty():
-                    self.note(f"{path} already exists. Pass --yes to overwrite it.", error=True)
+                choice, prior, problem = self._existing_log(path, assume_yes, continue_session)
+                if problem:
+                    self.note(problem, error=True)
                     print(self.notice, file=sys.stderr)
                     return 2
-                elif not self._confirm(f"{path} already exists. Overwrite it? [y/N]"):
+                if choice == "cancel":
+                    self.note("Start cancelled.")
                     return 0
+                if choice == "continue":
+                    resume = resume_state(prior)
         if confirm:
             if not sys.stdin.isatty():
                 self.note("Pass --start to run without the menu.", error=True)
                 print(self.notice, file=sys.stderr)
                 return 2
             log = f"Logging to {config.csv_path}." if config.csv_enabled else "CSV logging is off."
+            verb = "Continue" if resume is not None else "Start"
             prompt = (
-                f"Start {mode_summary(config)} on {resource}, stop at {cutoff_phrase(config)}? "
+                f"{verb} {mode_summary(config)} on {resource}, stop at {cutoff_phrase(config)}? "
                 f"{log} The load will turn on. [y/N]"
             )
             if not self._confirm(prompt):
@@ -1568,8 +1607,12 @@ class CliApp:
             print(self.notice, file=sys.stderr)
             return 2
         state = RunState()
+        if prior:
+            state.seed_history(prior)
         stop = threading.Event()
-        worker = threading.Thread(target=self._worker, args=(state, stop, config, resource), daemon=False)
+        worker = threading.Thread(
+            target=self._worker, args=(state, stop, config, resource, resume), daemon=False
+        )
         worker.start()
         interactive = sys.stdin.isatty() and sys.stdout.isatty()
         try:
@@ -1586,6 +1629,45 @@ class CliApp:
         if not interactive or not confirm:
             print(message)
         return code
+
+    def _existing_log(
+        self, path: Path, assume_yes: bool, continue_session: bool
+    ) -> tuple[str, list[Sample], str | None]:
+        """Choose continue, overwrite, or cancel for a CSV that is already there."""
+        if assume_yes and continue_session:
+            return "cancel", [], "Choose either --yes or --continue."
+        try:
+            samples = load_samples(path)
+        except ValueError:
+            samples = None
+        if continue_session:
+            if not samples:
+                return "cancel", [], f"{path} is not a discharge log, so it cannot be continued."
+            return "continue", samples, None
+        if assume_yes:
+            return "overwrite", [], None
+        if not sys.stdin.isatty():
+            return (
+                "cancel",
+                [],
+                f"{path} already exists. Pass --continue to resume it or --yes to overwrite it.",
+            )
+        if samples:
+            last = samples[-1]
+            answer = self._ask(
+                f"{path.name} already has {len(samples)} samples, "
+                f"{last.capacity_ah:.3f} Ah, {format_elapsed(last.elapsed_s)}. "
+                "Continue, overwrite, or cancel? [c/o/N]"
+            )
+            choice = log_choice(answer, resumable=True)
+            if choice == "continue":
+                return "continue", samples, None
+            if choice == "overwrite":
+                return "overwrite", [], None
+            return "cancel", [], None
+        if self._confirm(f"{path} already exists. Overwrite it? [y/N]"):
+            return "overwrite", [], None
+        return "cancel", [], None
 
     def print_ports(self) -> int:
         try:
@@ -1611,7 +1693,14 @@ class CliApp:
             return 1, result.message
         return 0, result.message
 
-    def _worker(self, state: RunState, stop: threading.Event, config: TestConfig, resource: str) -> None:
+    def _worker(
+        self,
+        state: RunState,
+        stop: threading.Event,
+        config: TestConfig,
+        resource: str,
+        resume=None,
+    ) -> None:
         try:
             load = self.connection.load
             if load is None or self.connection.resource != resource:
@@ -1632,6 +1721,7 @@ class CliApp:
                 stop,
                 on_sample=state.add_sample,
                 on_status=state.set_status,
+                resume=resume,
             )
             result = test.run()
             if test.off_error is not None:
@@ -2366,7 +2456,9 @@ def main(argv: list[str] | None = None) -> int:
     if args.list_ports:
         return app.print_ports()
     if args.start:
-        return app.run_discharge(confirm=False, assume_yes=args.yes)
+        return app.run_discharge(
+            confirm=False, assume_yes=args.yes, continue_session=args.continue_session
+        )
     if not sys.stdin.isatty():
         print(render_setup(app.form, app.connection, app.notice))
         return 0

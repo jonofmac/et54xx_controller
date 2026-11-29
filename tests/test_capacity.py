@@ -24,6 +24,7 @@ from capacity import (
     voltage_level_commands,
     voltage_gate_levels,
     load_samples,
+    resume_state,
     parse_range,
     load_saved_resource,
     save_saved_resource,
@@ -633,6 +634,81 @@ class CapacityTestCase(unittest.TestCase):
             path = Path(folder) / "log.csv"
             message = validate_config(config(path, cutoff_voltage_v=None))
         self.assertIn("at least one cutoff", message)
+
+    def test_wait_never_sleeps_a_negative_amount(self):
+        calls = {"n": 0}
+
+        def now() -> float:
+            calls["n"] += 1
+            if calls["n"] < 3:
+                return 0.0
+            return 5.0
+
+        slept: list[float] = []
+
+        def sleep(seconds: float) -> None:
+            if seconds < 0:
+                raise ValueError("sleep length must be non-negative")
+            slept.append(seconds)
+
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "log.csv"
+            test = CapacityTest(
+                FakeLoad(off_voltages=[70.0], on_voltages=[68.0]),
+                config(path),
+                threading.Event(),
+                lambda _sample: None,
+                now=now,
+                sleep=sleep,
+            )
+        self.assertTrue(test._wait(1.0))
+        self.assertTrue(slept)
+        self.assertTrue(all(seconds >= 0 for seconds in slept))
+
+    def test_continue_appends_the_log_and_keeps_the_totals(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "log.csv"
+            clock = Clock()
+            stop = threading.Event()
+
+            def sleep(seconds: float) -> None:
+                clock.sleep(seconds)
+                if clock.t >= 3:
+                    stop.set()
+
+            first = CapacityTest(
+                FakeLoad(off_voltages=[70.0], on_voltages=[68.0]),
+                config(path, cutoff_voltage_v=40.0, sample_interval_s=10.0),
+                stop,
+                lambda _sample: None,
+                now=clock.now,
+                sleep=sleep,
+            ).run()
+            self.assertEqual(first.reason, "stopped")
+            prior = load_samples(path)
+            carried = prior[-1].capacity_ah
+            elapsed = prior[-1].elapsed_s
+            self.assertGreater(carried, 0)
+
+            later = Clock()
+            continued = []
+            result = CapacityTest(
+                FakeLoad(off_voltages=[60.0], on_voltages=[58.0, 39.0]),
+                config(path, cutoff_voltage_v=40.0, sample_interval_s=10.0),
+                threading.Event(),
+                continued.append,
+                now=later.now,
+                sleep=later.sleep,
+                resume=resume_state(prior),
+            ).run()
+            self.assertEqual(result.reason, "cutoff")
+            self.assertGreater(continued[-1].capacity_ah, carried)
+            self.assertGreater(continued[0].elapsed_s, elapsed - 0.001)
+            text = path.read_text(encoding="utf-8")
+            self.assertEqual(text.count(CSV_HEADER[0]), 1)
+            reloaded = load_samples(path)
+            self.assertGreater(len(reloaded), len(prior))
+            self.assertGreater(reloaded[-1].capacity_ah, carried)
 
 
 if __name__ == "__main__":

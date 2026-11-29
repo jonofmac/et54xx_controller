@@ -29,6 +29,7 @@ from et54xx_cli import (
     csv_path_problem,
     entry_problem,
     format_elapsed,
+    log_choice,
     format_sample_line,
     form_from_settings,
     overrides_used,
@@ -234,6 +235,10 @@ class ParseTests(unittest.TestCase):
         self.assertEqual(classify_command(" S "), ("start", None))
         self.assertEqual(classify_command(""), ("unknown", None))
         self.assertEqual(classify_command("ports"), ("ports", None))
+        self.assertEqual(log_choice("c", True), "continue")
+        self.assertEqual(log_choice("overwrite", True), "overwrite")
+        self.assertEqual(log_choice(None, True), "cancel")
+        self.assertEqual(log_choice("c", False), "cancel")
 
     def test_menu_keys_build_a_command(self):
         buffer = ""
