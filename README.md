@@ -76,7 +76,7 @@ Options on the command line replace the saved value for this run and are written
 python et54xx_cli.py --mode CC --current 2 --cutoff-voltage 40 --csv pack.csv --start
 ```
 
-`--yes` overwrites an existing CSV without asking. `--no-csv` runs without a log. `--list-ports` prints the serial resources and exits. `python et54xx_cli.py --help` lists the rest.
+If the CSV already holds a discharge log, start asks whether to continue that session or overwrite it. Continuing keeps the recorded amp-hours, energy, and elapsed time and appends new samples. `--continue` resumes without asking. `--yes` overwrites without asking. `--no-csv` runs without a log. `--list-ports` prints the serial resources and exits. `python et54xx_cli.py --help` lists the rest.
 
 The file can be started directly once it is executable, from a console where `.venv` is already active:
 

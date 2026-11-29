@@ -303,6 +303,39 @@ class TestResult:
     message: str
 
 
+@dataclass(frozen=True)
+class ResumeState:
+    """Totals already recorded in a log that a new run should carry forward.
+
+    The time the program was stopped is not included. Elapsed, amp-hours, and
+    watt-hours continue from the last sample.
+    """
+
+    elapsed_s: float
+    capacity_ah: float
+    energy_wh: float
+
+
+def resume_state(samples: list[Sample]) -> ResumeState:
+    """Build the resume point from the last sample in a discharge log."""
+    last = samples[-1]
+    return ResumeState(last.elapsed_s, last.capacity_ah, last.energy_wh)
+
+
+def _end_csv_with_newline(path: Path) -> None:
+    """Make an appended row start on its own line."""
+    try:
+        with path.open("ab+") as handle:
+            handle.seek(0, 2)
+            if handle.tell() == 0:
+                return
+            handle.seek(-1, 2)
+            if handle.read(1) != b"\n":
+                handle.write(b"\n")
+    except OSError:
+        return
+
+
 def _mode_text(config: TestConfig) -> str:
     if config.mode == "CC":
         return f"CC {config.current_a:.3f} A."
@@ -611,6 +644,7 @@ class CapacityTest:
         on_status=None,
         now=None,
         sleep=None,
+        resume: ResumeState | None = None,
     ):
         self.load = load
         self.config = config
@@ -619,9 +653,11 @@ class CapacityTest:
         self.on_status = on_status or (lambda _message: None)
         self.now = now or time.monotonic
         self.sleep = sleep or time.sleep
+        self._resume = resume
         self.off_error: Exception | None = None
         self.capacity_ah = 0.0
         self.energy_wh = 0.0
+        self._elapsed_base = 0.0
         self.t0 = 0.0
         self.last_loaded_v = 0.0
         self.last_loaded_i = 0.0
@@ -674,6 +710,15 @@ class CapacityTest:
                 ),
             )
 
+        if self._resume is not None:
+            self.capacity_ah = self._resume.capacity_ah
+            self.energy_wh = self._resume.energy_wh
+            self._elapsed_base = self._resume.elapsed_s
+            self.on_status(
+                f"Continuing from {self._resume.capacity_ah:.3f} Ah, "
+                f"{self._resume.energy_wh:.1f} Wh, "
+                f"elapsed {self._resume.elapsed_s:.0f} s."
+            )
         self.t0 = self.now()
         self.last_loaded_v = resting
         self.last_loaded_i = _estimated_current(self.config, resting)
@@ -822,7 +867,7 @@ class CapacityTest:
         load_on: bool,
         source: str,
     ) -> Sample:
-        elapsed = max(0.0, self.now() - self.t0)
+        elapsed = self._elapsed_base + max(0.0, self.now() - self.t0)
         sample = Sample(
             timestamp=datetime.now(),
             elapsed_s=elapsed,
@@ -846,9 +891,13 @@ class CapacityTest:
             return
         if self._writer is None:
             path = Path(self.config.csv_path).expanduser()
-            self._file = path.open("w", newline="", encoding="utf-8")
+            append = self._resume is not None and path.exists()
+            if append:
+                _end_csv_with_newline(path)
+            self._file = path.open("a" if append else "w", newline="", encoding="utf-8")
             self._writer = csv.writer(self._file)
-            self._writer.writerow(CSV_HEADER)
+            if not append:
+                self._writer.writerow(CSV_HEADER)
         open_text = "" if sample.open_circuit_voltage_v is None else f"{sample.open_circuit_voltage_v:.4f}"
         self._writer.writerow(
             [
@@ -883,11 +932,14 @@ class CapacityTest:
 
     def _wait(self, seconds: float) -> bool:
         end = self.now() + max(0.0, seconds)
-        while self.now() < end:
-            if self.stop_event.is_set():
-                return False
-            self.sleep(min(0.05, end - self.now()))
-        return True
+        while not self.stop_event.is_set():
+            # Read the clock once. A second read can land past the deadline and
+            # hand time.sleep a negative number, which stops a long run.
+            remaining = end - self.now()
+            if remaining <= 0:
+                return True
+            self.sleep(min(0.05, remaining))
+        return False
 
     def _shutdown(self) -> None:
         try:

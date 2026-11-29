@@ -27,6 +27,7 @@ from capacity import (
     Sample,
     list_visa_resources,
     load_samples,
+    resume_state,
     load_saved_resource,
     load_settings,
     save_saved_resource,
@@ -85,6 +86,7 @@ class CapacityApp(tk.Tk):
         self.cutoff_ah: float | None = None
         self.ocv_mode = False
         self.run_started: float | None = None
+        self.elapsed_base = 0.0
         self.finished_elapsed: float | None = None
         self._cutoff_lines: list = []
         self._voltage_line = None
@@ -1239,16 +1241,42 @@ class CapacityApp(tk.Tk):
         if error:
             messagebox.showerror("Check the test settings", error, parent=self)
             return None
-        path = Path(config.csv_path).expanduser()
-        if config.csv_enabled and path.exists():
-            overwrite = messagebox.askyesno(
-                "Overwrite log",
-                f"{path} already exists. Overwrite it?",
+        return config
+
+    def _existing_log_choice(self, path: Path) -> tuple[str | None, list[Sample]]:
+        """Return continue or overwrite, plus samples when continuing.
+
+        Cancel returns (None, []).
+        """
+        samples: list[Sample] | None
+        try:
+            samples = load_samples(path)
+        except ValueError:
+            samples = None
+        if samples:
+            last = samples[-1]
+            answer = messagebox.askyesnocancel(
+                "Existing log",
+                (
+                    f"{path.name} already has {len(samples)} samples, "
+                    f"{last.capacity_ah:.3f} Ah, {_format_elapsed(last.elapsed_s)}.\n\n"
+                    "Continue that session?\n"
+                    "Yes continues from the last sample.\n"
+                    "No starts over and overwrites the file."
+                ),
                 parent=self,
             )
-            if not overwrite:
-                return None
-        return config
+            if answer is None:
+                return None, []
+            return ("continue" if answer else "overwrite"), (samples if answer else [])
+        overwrite = messagebox.askyesno(
+            "Overwrite log",
+            f"{path} already exists. Overwrite it?",
+            parent=self,
+        )
+        if not overwrite:
+            return None, []
+        return "overwrite", []
 
     def _start(self) -> None:
         if self.running or self._busy():
@@ -1260,28 +1288,47 @@ class CapacityApp(tk.Tk):
         resource = self._connection_settings()
         if resource is None:
             return
-        self.samples.clear()
+        prior: list[Sample] = []
+        resume = None
+        if config.csv_enabled:
+            path = Path(config.csv_path).expanduser()
+            if path.exists() and path.is_file():
+                choice, prior = self._existing_log_choice(path)
+                if choice is None:
+                    return
+                if choice == "continue":
+                    resume = resume_state(prior)
+        self.samples = list(prior)
+        self.elapsed_base = prior[-1].elapsed_s if prior else 0.0
         self._clear_chart()
         self.cutoff_voltage = config.cutoff_voltage_v
         self.cutoff_current = config.cutoff_current_a
         self.cutoff_ah = config.cutoff_discharge_ah
         self.finished_elapsed = None
         self._draw_cutoff()
-        self._apply_voltage_legend(config.ocv_enabled)
+        self._apply_voltage_legend(config.ocv_enabled or any(sample.source == "open_circuit" for sample in prior))
         self.canvas.draw_idle()
-        for name in self.readout_values:
-            self.readout_values[name].configure(text="—")
+        if prior:
+            self._show_sample(prior[-1])
+            self._redraw()
+        else:
+            for name in self.readout_values:
+                self.readout_values[name].configure(text="—")
         self.stop_event.clear()
         self.running = True
         self.run_started = time.perf_counter()
         self._sync_buttons()
-        if config.csv_enabled:
+        if resume is not None:
+            self._set_status(
+                f"Continuing from {resume.capacity_ah:.3f} Ah. Logging to {config.csv_path}"
+            )
+        elif config.csv_enabled:
             self._set_status(f"Starting. Logging to {config.csv_path}")
         else:
             self._set_status("Starting. CSV logging is off.")
-        self._spawn(self._test_worker, resource, config)
+        self._spawn(self._test_worker, resource, config, resume)
 
-    def _test_worker(self, resource: str, config: TestConfig) -> None:
+    def _test_worker(self, resource: str, config: TestConfig, resume=None) -> None:
         try:
             if self.session is None:
                 self.session = ET54Load(resource)
@@ -1294,6 +1341,7 @@ class CapacityApp(tk.Tk):
                 self.stop_event,
                 on_sample=lambda sample: self.queue.put(("sample", sample)),
                 on_status=lambda text: self.queue.put(("status", text)),
+                resume=resume,
             )
             result = test.run()
         except Exception as exc:
@@ -1436,7 +1484,7 @@ class CapacityApp(tk.Tk):
 
     def _tick_elapsed(self) -> None:
         if self.run_started is not None:
-            elapsed = time.perf_counter() - self.run_started
+            elapsed = self.elapsed_base + (time.perf_counter() - self.run_started)
         elif self.finished_elapsed is not None:
             elapsed = self.finished_elapsed
         else:
